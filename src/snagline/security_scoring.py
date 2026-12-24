@@ -195,12 +195,32 @@ class SecurityScoringEngine:
                 f"got {type(tool_sensitivities).__name__}"
             )
         if tool_sensitivities:
+            seen: set[str] = set()
             for k, v in tool_sensitivities.items():
                 if not isinstance(k, str):
                     raise ValueError(
                         f"tool_sensitivities keys must be strings; got {k!r}"
                     )
-                self.tool_sensitivities[k.lower()] = _validate_sensitivity(
+                # evaluate() looks up tool_name.strip().lower(), so store the
+                # same form. A blank key could never match and would silently
+                # leave the tool on the unknown-tool penalty (#1199).
+                normalized = k.strip().lower()
+                if not normalized:
+                    raise ValueError(
+                        "tool_sensitivities keys must be non-empty, "
+                        f"non-whitespace strings; got {k!r}"
+                    )
+                # Two supplied keys that normalize to the same name would
+                # silently overwrite each other, so the lower value could
+                # win by iteration order. Overriding a built-in default is
+                # still fine, that is not a duplicate in the supplied map.
+                if normalized in seen:
+                    raise ValueError(
+                        "tool_sensitivities keys must be unique after "
+                        f"stripping and lowercasing; got duplicate {k!r}"
+                    )
+                seen.add(normalized)
+                self.tool_sensitivities[normalized] = _validate_sensitivity(
                     v, f"tool_sensitivities[{k!r}]"
                 )
 
@@ -216,6 +236,18 @@ class SecurityScoringEngine:
             raise ValueError("tool_name must be a non-empty, non-whitespace string")
         if not isinstance(action, str):
             raise ValueError("action must be a string")
+        if findings is not None:
+            if not isinstance(findings, (list, tuple)):
+                raise ValueError(
+                    "findings must be a list or tuple of mappings, or None; "
+                    f"got {type(findings).__name__}"
+                )
+            for index, item in enumerate(findings):
+                if not isinstance(item, Mapping):
+                    raise ValueError(
+                        f"findings[{index}] must be a mapping; "
+                        f"got {type(item).__name__}"
+                    )
         factors: list[SecurityFactor] = []
         rule_ids: list[str] = []
 

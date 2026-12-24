@@ -92,11 +92,58 @@ def test_adjacent_floats_keep_small_updates_to_the_mean(reload: bool) -> None:
     assert tool.std_latency == pytest.approx(0.2)
 
 
+@pytest.mark.parametrize("field", ["min_latency", "max_latency"])
+@pytest.mark.parametrize("value", [True, False, 10**400, -1, float("nan"), "5"])
+def test_invalid_latency_bound_names_field_and_tool(field: str, value: object) -> None:
+    data = {"count": 1, "mean_latency": 1, field: value}
+    with pytest.raises(ValueError, match=f"'search': {field} latency bound must be"):
+        ToolBaseline.from_dict(data, name="search")
+
+
+def test_valid_latency_bounds_load_as_floats() -> None:
+    data = {"count": 1, "mean_latency": 1, "min_latency": 0, "max_latency": 2.5}
+    tool = ToolBaseline.from_dict(data, name="search")
+    assert (tool.min_latency, tool.max_latency) == (0.0, 2.5)
+
+
 @pytest.mark.parametrize("residual", [float("nan"), float("inf"), "bad", 1.0, True])
 def test_invalid_mean_residual_is_rejected(residual: object) -> None:
     data = {"count": 2, "mean_latency": 1.0, "mean_latency_residual": residual}
     with pytest.raises(ValueError, match="mean_latency_residual"):
         ToolBaseline.from_dict(data, name="search")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("total_steps", "5"),
+        ("total_steps", -1),
+        ("total_steps", True),
+        ("total_steps", 2.0),
+        ("fitted_at", True),
+        ("fitted_at", "5"),
+        ("fitted_at", -1.0),
+        ("fitted_at", float("nan")),
+        ("fitted_at", float("inf")),
+        ("fitted_at", 10**400),
+        ("tools", []),
+        ("tools", None),
+        ("embedding_centroid", "12"),
+        ("embedding_centroid", [1.0, "2"]),
+        ("embedding_centroid", [True]),
+        ("embedding_centroid", [float("nan")]),
+        ("embedding_centroid", [10**400]),
+        ("embedding_count", True),
+        ("embedding_count", -1),
+        ("embedding_count", 1.5),
+        ("embedding_model", ""),
+        ("embedding_model", 3),
+    ],
+)
+def test_invalid_profile_field_is_rejected_by_name(field: str, value: object) -> None:
+    data = {"tools": {}, "embedding_centroid": [1.0], field: value}
+    with pytest.raises(ValueError, match=field):
+        BaselineProfile.from_dict(data)
 
 
 def test_legacy_profile_restores_spread_without_squaring_the_mean() -> None:
@@ -107,6 +154,14 @@ def test_legacy_profile_restores_spread_without_squaring_the_mean() -> None:
     assert tool.std_latency == 2.0
     tool.add(1.5e200, error=False)
     assert tool.std_latency == pytest.approx(2.0**0.5)
+
+
+@pytest.mark.parametrize("field", ["count", "latency_count", "error_count"])
+@pytest.mark.parametrize("value", [True, 1.5, 1.0, "1"])
+def test_count_that_is_not_an_integer_is_rejected(field: str, value: object) -> None:
+    data = {"count": 2, "latency_count": 1, "error_count": 0, field: value}
+    with pytest.raises(ValueError, match=f"'search': {field} must be an integer"):
+        ToolBaseline.from_dict(data, name="search")
 
 
 def test_fit_baseline_aggregates_per_tool(tmp_path):
