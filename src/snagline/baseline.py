@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import IO, Any
 
@@ -50,11 +51,12 @@ def _usable_latency(latency_ms: float) -> bool:
     profile -- the fail-soft handling ``fit_baseline_from_jsonl``'s docstring
     already promises for malformed lines.
     """
-    return (
-        isinstance(latency_ms, (int, float))
-        and math.isfinite(latency_ms)
-        and latency_ms >= 0.0
-    )
+    if isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float)):
+        return False
+    try:
+        return math.isfinite(latency_ms) and latency_ms >= 0.0
+    except OverflowError:  # an integer outside float range (#1193)
+        return False
 
 
 def _validate_moments(mean: Any, std: Any) -> tuple[float, float]:
@@ -91,7 +93,7 @@ def _validate_moments(mean: Any, std: Any) -> tuple[float, float]:
 def _validate_count(
     value: Any, field: str, *, tool: str, limit: int | None = None
 ) -> int:
-    """Coerce a persisted count, rejecting values that poison the rate channels.
+    """Validate a persisted count, rejecting values that poison the rate channels.
 
     Sibling of ``_validate_moments`` for the *count* fields (issue #722): the
     live ``add()`` path only ever raises them, so a negative, non-finite, or
@@ -101,27 +103,23 @@ def _validate_count(
     the channel; a negative ``error_count`` moves the healthy reference rate
     below zero, so any healthy live rate pages critical. ``error_count`` and
     ``latency_count`` are subsets of ``count`` on every path that produces
-    them, so a value above it is not a count of anything.
+    them, so a value above it is not a count of anything. Only real integers
+    pass: ``int()`` would load ``2.5`` as 2 and ``True`` as 1 (issue #1192).
     """
-    try:
-        # int() raises ValueError for NaN and non-numeric strings, and
-        # OverflowError for an infinite JSON literal -- all corruption the
-        # diagnostic below should name, not propagate.
-        n = int(value)
-    except (TypeError, ValueError, OverflowError) as exc:
+    if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(
             f"baseline tool {tool!r}: {field} must be an integer; got {value!r}"
-        ) from exc
-    if n < 0:
-        raise ValueError(f"baseline tool {tool!r}: {field} must be >= 0; got {n!r}")
-    if limit is not None and n > limit:
-        raise ValueError(
-            f"baseline tool {tool!r}: {field} must be <= count ({limit}); got {n!r}"
         )
-    return n
+    if value < 0:
+        raise ValueError(f"baseline tool {tool!r}: {field} must be >= 0; got {value!r}")
+    if limit is not None and value > limit:
+        raise ValueError(
+            f"baseline tool {tool!r}: {field} must be <= count ({limit}); got {value!r}"
+        )
+    return value
 
 
-def _optional_latency(value: Any) -> float | None:
+def _optional_latency(value: Any, field: str, *, tool: str) -> float | None:
     """Validate a persisted optional latency bound, or None when absent.
 
     ``min_latency`` / ``max_latency`` are absent on legacy profiles and on tools
@@ -134,10 +132,30 @@ def _optional_latency(value: Any) -> float | None:
         return None
     if not _usable_latency(value):
         raise ValueError(
-            f"baseline latency bound must be a finite, non-negative number; "
-            f"got {value!r}"
+            f"baseline tool {tool!r}: {field} latency bound must be a finite, "
+            f"non-negative number; got {value!r}"
         )
     return float(value)
+
+
+def _is_finite_number(value: Any) -> bool:
+    """Whether a persisted value is a real number that fits in a float."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an integer outside float range
+        return False
+
+
+def _profile_count(data: dict, name: str) -> int:
+    """Read an optional whole-number field of a persisted profile."""
+    value = data.get(name, 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(
+            f"baseline {name} must be a non-negative integer; got {value!r}"
+        )
+    return value
 
 
 @dataclass
@@ -300,8 +318,12 @@ class ToolBaseline:
             tool=tool_name,
             limit=tb.count,
         )
-        tb.min_latency = _optional_latency(data.get("min_latency"))
-        tb.max_latency = _optional_latency(data.get("max_latency"))
+        tb.min_latency = _optional_latency(
+            data.get("min_latency"), "min_latency", tool=tool_name
+        )
+        tb.max_latency = _optional_latency(
+            data.get("max_latency"), "max_latency", tool=tool_name
+        )
         return tb
 
 
@@ -373,28 +395,47 @@ class BaselineProfile:
 
     @classmethod
     def from_dict(cls, data: dict) -> BaselineProfile:
-        skipped_lines = data.get("skipped_lines", 0)
-        if (
-            isinstance(skipped_lines, bool)
-            or not isinstance(skipped_lines, int)
-            or skipped_lines < 0
+        # Name the bad field at load instead of leaking an AttributeError or
+        # handing a wrong-typed value to the detectors (issue #1191).
+        fitted_at = data.get("fitted_at", 0.0)
+        if not _is_finite_number(fitted_at) or fitted_at < 0:
+            raise ValueError(
+                f"baseline fitted_at must be a finite, non-negative number; "
+                f"got {fitted_at!r}"
+            )
+        tools = data.get("tools", {})
+        if not isinstance(tools, Mapping):
+            raise ValueError(
+                f"baseline tools must be a mapping; got {type(tools).__name__}"
+            )
+        centroid = data.get("embedding_centroid")
+        if centroid is not None and (
+            not isinstance(centroid, list)
+            or not all(_is_finite_number(v) for v in centroid)
         ):
             raise ValueError(
-                f"baseline skipped_lines must be a non-negative integer; "
-                f"got {skipped_lines!r}"
+                "baseline embedding_centroid must be a list of finite numbers or None"
+            )
+        embedding_count = _profile_count(data, "embedding_count")
+        embedding_model = data.get("embedding_model")
+        if embedding_model is not None and (
+            not isinstance(embedding_model, str) or not embedding_model.strip()
+        ):
+            raise ValueError(
+                f"baseline embedding_model must be a non-empty string or None; "
+                f"got {embedding_model!r}"
             )
         profile = cls(
-            total_steps=data.get("total_steps", 0),
-            fitted_at=float(data.get("fitted_at", 0.0)),
-            skipped_lines=skipped_lines,
+            total_steps=_profile_count(data, "total_steps"),
+            fitted_at=float(fitted_at),
+            skipped_lines=_profile_count(data, "skipped_lines"),
         )
-        for name, tb in data.get("tools", {}).items():
+        for name, tb in tools.items():
             profile.tools[name] = ToolBaseline.from_dict(tb, name)
-        centroid = data.get("embedding_centroid")
         if centroid is not None:
             profile.embedding_centroid = [float(v) for v in centroid]
-            profile.embedding_count = int(data.get("embedding_count", 0))
-            profile.embedding_model = data.get("embedding_model")
+            profile.embedding_count = embedding_count
+            profile.embedding_model = embedding_model
         return profile
 
 

@@ -350,6 +350,27 @@ def test_security_scoring_rejects_non_string_tool_names(bad_key):
         SecurityScoringEngine(tool_sensitivities={bad_key: 50})
 
 
+@pytest.mark.parametrize("bad_key", ["", "   ", "\t\n"])
+def test_security_scoring_rejects_blank_tool_names(bad_key):
+    with pytest.raises(ValueError, match="tool_sensitivities keys must be non-empty"):
+        SecurityScoringEngine(tool_sensitivities={bad_key: 10})
+
+
+def test_security_scoring_normalizes_padded_tool_names():
+    engine = SecurityScoringEngine(tool_sensitivities={"  Deploy ": 12})
+
+    assert engine.tool_sensitivities["deploy"] == 12.0
+    assert "  deploy " not in engine.tool_sensitivities
+    assert engine.evaluate("deploy").score == 12.0
+
+
+def test_security_scoring_rejects_duplicate_normalized_tool_names():
+    # " Deploy " and "deploy" are the same key after normalization, so the
+    # second value would silently overwrite the first.
+    with pytest.raises(ValueError, match="must be unique after"):
+        SecurityScoringEngine(tool_sensitivities={" Deploy ": 90, "deploy": 5})
+
+
 def test_security_scoring_keeps_numeric_sensitivities_working():
     engine = SecurityScoringEngine(
         tool_sensitivities={
@@ -385,3 +406,24 @@ def test_evaluate_rejects_invalid_tool_name_and_action() -> None:
         engine.evaluate("   ")
     with pytest.raises(ValueError, match="action must be a string"):
         engine.evaluate("Read", action=123)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("findings", ["bad", "", {}, {"rule_id": "r"}, 5, 0])
+def test_evaluate_rejects_findings_that_are_not_a_list(findings: object) -> None:
+    with pytest.raises(ValueError, match="findings must be a list"):
+        SecurityScoringEngine().evaluate("Read", findings=findings)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("item", [123, "bad", None, ["rule_id"]])
+def test_evaluate_names_the_finding_that_is_not_a_mapping(item: object) -> None:
+    findings = [{"rule_id": "r"}, item]
+    with pytest.raises(ValueError, match=r"findings\[1\] must be a mapping"):
+        SecurityScoringEngine().evaluate("Read", findings=findings)  # type: ignore[arg-type]
+
+
+def test_evaluate_scores_a_tuple_of_findings_like_a_list() -> None:
+    engine = SecurityScoringEngine()
+    finding = {"rule_id": "r", "severity": "high"}
+    as_tuple = engine.evaluate("Read", findings=(finding,))  # type: ignore[arg-type]
+    assert as_tuple == engine.evaluate("Read", findings=[finding])
+    assert engine.evaluate("Read", findings=[]) == engine.evaluate("Read")

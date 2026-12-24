@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -101,6 +102,16 @@ class StepEvent:
             raise ValueError("step_id must be a non-empty string")
         if not isinstance(self.episode_id, str) or not self.episode_id.strip():
             raise ValueError("episode_id must be a non-empty string")
+        for label, value in (
+            ("tool_name", self.tool_name),
+            ("error_type", self.error_type),
+            ("intent", self.intent),
+        ):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(
+                    f"{label} must be a non-empty, non-whitespace string or None; "
+                    f"got {type(value).__name__}"
+                )
         # Numeric and container fields are typed here, not at first use: a
         # wrong-typed value otherwise survives construction and either raises
         # ``TypeError`` deep inside a detector or is folded into the detection
@@ -148,6 +159,32 @@ class EpisodeMeta:
     agent_name: str | None = None
     started_at: float | None = None
     tags: dict = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        # Same contract as StepEvent (issue #1190): messages carry the type name
+        # of a wrong-typed value, never the value itself.
+        if not isinstance(self.episode_id, str) or not self.episode_id.strip():
+            raise ValueError("episode_id must be a non-empty string")
+        if self.agent_name is not None and (
+            not isinstance(self.agent_name, str) or not self.agent_name.strip()
+        ):
+            raise ValueError("agent_name must be a non-empty string or None")
+        if self.started_at is not None:
+            if isinstance(self.started_at, bool) or not isinstance(
+                self.started_at, (int, float)
+            ):
+                raise ValueError(
+                    "started_at must be a number or None; "
+                    f"got {type(self.started_at).__name__}"
+                )
+            try:
+                usable = math.isfinite(self.started_at) and self.started_at >= 0
+            except OverflowError:  # an integer outside float range
+                usable = False
+            if not usable:
+                raise ValueError("started_at must be finite and non-negative")
+        if not isinstance(self.tags, dict):
+            raise ValueError(f"tags must be a dict; got {type(self.tags).__name__}")
 
 
 def _freeze_sig_part(part: str | bytes | bytearray | None) -> str | bytes | None:
@@ -328,6 +365,15 @@ def stable_signature_text(value: Any, *, preserve_keys: bool = False) -> str:
         sort_keys=True,
         default=str,
     )
+
+
+def sanitize_optional_string(value: Any) -> str | None:
+    """Return a valid optional string value, or ``None`` for anything else.
+
+    Adapter boundaries use this so host-supplied telemetry cannot raise out of
+    monitoring while ``StepEvent`` itself stays strict (issue #1189).
+    """
+    return value if isinstance(value, str) and value.strip() else None
 
 
 def step_clock() -> float:
